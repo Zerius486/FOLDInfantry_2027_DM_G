@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "alg_lpf.h"
+#include "app_chassis_link.h"
 #include "app_protocol.h"
 #include "app_referee.h"
 #include "bsp_fdcan.h"
@@ -34,14 +35,14 @@ enum {
   kStandardVisionEnabled = 0U,
   kStandardKeyboardMouseEnabled = 1U,
   kStandardRemoteSwitchSafeModeEnabled = 0U,
-  // 单机测试掩码：kUnitTestNone = 整车正常运行（当前）；
-  // kUnitTestGm6020PitchTest = 只跑 GM6020(pitch) 台架调试（整车隔离，只初始化
-  // FDCAN2 + DT7）；下次台测就把下面这行改成它，测完再改回 kUnitTestNone。
+  // 单机测试掩码：kUnitTestNone = 整车正常运行（当前）。
   kStandardUnitTestMask = kUnitTestNone,
   kStandardManagerPeriodMs = 10,
   kStandardGimbalPeriodMs = 2,
   kStandardChassisPeriodMs = 2,
   kStandardShootPeriodMs = 2,
+  // 板间链路：Chassis 任务 2ms 节拍，5 分频 = 每 10ms 发一帧。
+  kStandardChassisLinkDivider = 5,
   kStandardMotorCount = 4,
   kStandardCanDataLength = 8,
   kStandardDt7OfflineTimeoutMs = 100,
@@ -82,7 +83,7 @@ static const float kStandardMousePitchRadPerCount = 0.0008f;
 static const float kStandardImuHeaterTargetTemperatureC = 40.0f;
 static const float kStandardPitchOffsetRad = -1.66286434f;
 
-// GM6020 pitch 速度反馈处理（与 app_gm6020_test.c 台测验证过的一致）：
+// GM6020 pitch 速度反馈处理：
 //   1rpm 量化台阶 ≈0.105rad/s，经速度环 kp 会放大成电流抖动 → 先低通；
 //   误差小于 1.5 个量化台阶时视为"已到位"（把反馈当作目标值送 PID），
 //   比例项不再跟着台阶来回打（不嗡），积分照常工作（不发软）。
@@ -580,7 +581,7 @@ static void StandardChassisControl(void) {
 }
 
 // pitch 闭环计算：速度反馈先低通 + 误差死区（治 1rpm 量化引起的静止嗡声），
-// 上报仍用真实反馈值。与 app_gm6020_test.c 台测里验证过的做法一致。
+// 上报仍用真实反馈值。
 static void StandardPitchCurrentCalculate(void) {
   float raw_omega = g_standard.pitch_motor.state.omega;
   float feedback = Lpf1stUpdate(&g_standard_pitch_speed_lpf, raw_omega);
@@ -816,7 +817,7 @@ static void StandardUpdateVisionTx(void) {
   g_gimbal_to_vision.bullet_count = g_standard.bullet_count;
 }
 
-uint32_t ManagerTaskInit(void) {
+__attribute__((unused)) static uint32_t LegacyManagerTaskInit(void) {
   if (StandardIsUnitTestMode()) {
     return UnitTestInit(kStandardUnitTestMask);
   }
@@ -824,7 +825,7 @@ uint32_t ManagerTaskInit(void) {
   return kStandardManagerPeriodMs;
 }
 
-void ManagerTaskLoop(void) {
+__attribute__((unused)) static void LegacyManagerTaskLoop(void) {
   if (StandardIsUnitTestMode()) {
     UnitTestLoop();
     return;
@@ -839,7 +840,7 @@ void ManagerTaskLoop(void) {
   }
 }
 
-uint32_t GimbalTaskInit(void) {
+__attribute__((unused)) static uint32_t LegacyGimbalTaskInit(void) {
   if (StandardIsUnitTestMode()) {
     return kStandardGimbalPeriodMs;
   }
@@ -850,7 +851,7 @@ uint32_t GimbalTaskInit(void) {
   return kStandardGimbalPeriodMs;
 }
 
-void GimbalTaskLoop(void) {
+__attribute__((unused)) static void LegacyGimbalTaskLoop(void) {
   if (StandardIsUnitTestMode()) {
     return;
   }
@@ -865,7 +866,7 @@ void GimbalTaskLoop(void) {
   StandardGimbalControl();
 }
 
-uint32_t ChassisTaskInit(void) {
+__attribute__((unused)) static uint32_t LegacyChassisTaskInit(void) {
   if (StandardIsUnitTestMode()) {
     return kStandardChassisPeriodMs;
   }
@@ -876,7 +877,7 @@ uint32_t ChassisTaskInit(void) {
   return kStandardChassisPeriodMs;
 }
 
-void ChassisTaskLoop(void) {
+__attribute__((unused)) static void LegacyChassisTaskLoop(void) {
   if (StandardIsUnitTestMode()) {
     return;
   }
@@ -890,7 +891,7 @@ void ChassisTaskLoop(void) {
   StandardChassisControl();
 }
 
-uint32_t ShootTaskInit(void) {
+__attribute__((unused)) static uint32_t LegacyShootTaskInit(void) {
   if (StandardIsUnitTestMode()) {
     return kStandardShootPeriodMs;
   }
@@ -901,7 +902,7 @@ uint32_t ShootTaskInit(void) {
   return kStandardShootPeriodMs;
 }
 
-void ShootTaskLoop(void) {
+__attribute__((unused)) static void LegacyShootTaskLoop(void) {
   if (StandardIsUnitTestMode()) {
     return;
   }
@@ -913,4 +914,47 @@ void ShootTaskLoop(void) {
     return;
   }
   StandardShootControl();
+}
+
+// ============================================================================
+// 新任务钩子：原 Chassis 任务槽位改作板间链路转发。
+// Manager / Gimbal / Shoot 的强钩子已改名 Legacy*，框架自动回落到 app_task.c 的
+// weak 空实现；原底盘控制实现完整保留在 StandardChassisControl() 中，将来恢复时
+// 把 Legacy 前缀去掉、恢复原钩子名即可。
+// ============================================================================
+
+uint32_t ChassisTaskInit(void) {
+  // 只初始化本任务需要的外设；不调用 StandardSharedInit()，避免电机/IMU/达妙使能。
+  UartInit(&huart5, Dt7RxCallback);  // DT7（PD2/SBUS 接口，仅 RX）
+  ChassisLinkInit();                 // UART7（PE8 TX / PE7 RX）
+  return kStandardChassisPeriodMs;   // 2ms 节拍
+}
+
+void ChassisTaskLoop(void) {
+  static uint8_t divider;
+
+  if (StandardIsUnitTestMode()) {
+    return;
+  }
+
+  // 2ms × 5 = 10ms 发一帧，与 docs/chassis_link_protocol.md 一致。
+  divider++;
+  if (divider < (uint8_t)kStandardChassisLinkDivider) {
+    return;
+  }
+  divider = 0U;
+
+  float vx = StandardClamp(-StandardRcNormalize(g_dt7_object.rocker.ch3) -
+                               (float)g_dt7_object.key.w +
+                               (float)g_dt7_object.key.s,
+                           -1.0f, 1.0f);
+  float vy = StandardClamp(StandardRcNormalize(g_dt7_object.rocker.ch2) +
+                               (float)g_dt7_object.key.a -
+                               (float)g_dt7_object.key.d,
+                           -1.0f, 1.0f);
+  float wz = StandardClamp(
+      StandardChassisYawRateCommand() / kStandardMaxOmegaRadps, -1.0f, 1.0f);
+
+  ChassisLinkSendCommand(vx, vy, wz, !StandardIsSafeMode(),
+                         StandardAutoSpinIsEnabled());
 }

@@ -13,9 +13,6 @@ typedef enum {
   kUnitTestUart = (1U << 3),
   kUnitTestFdcan3MotorSpin = (1U << 4),
   kUnitTestRemoteChassisDrive = (1U << 5),
-  // GM6020(pitch) 单机调试：只占用 FDCAN2 + UART5，故不加入 kUnitTestAll，
-  // 避免与 kUnitTestFdcan/kUnitTestRemote 同时初始化 FDCAN2/UART5 产生冲突。
-  kUnitTestGm6020PitchTest = (1U << 6),
   kUnitTestAll = kUnitTestRemote | kUnitTestFdcan | kUnitTestImu |
                  kUnitTestUart | kUnitTestFdcan3MotorSpin |
                  kUnitTestRemoteChassisDrive,

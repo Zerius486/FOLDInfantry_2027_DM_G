@@ -4,7 +4,6 @@
 #include <stdbool.h>
 #include <string.h>
 
-#include "app_gm6020_test.h"
 #include "bsp_fdcan.h"
 #include "bsp_uart.h"
 #include "cmsis_os2.h"
@@ -249,9 +248,6 @@ uint32_t UnitTestInit(uint32_t selected_mask) {
   UnitTestInitFdcan3MotorSpin();
   UnitTestInitImu();
   UnitTestInitUart();
-  if (UnitTestIsSelected(kUnitTestGm6020PitchTest)) {
-    Gm6020TestInit();
-  }
 
   g_unit_test_is_initialized = true;
   return kUnitTestPeriodMs;
@@ -593,7 +589,4 @@ void UnitTestLoop(void) {
   UnitTestUpdateRemoteChassisDrive();
   UnitTestUpdateImu();
   UnitTestUpdateUart();
-  if (UnitTestIsSelected(kUnitTestGm6020PitchTest)) {
-    Gm6020TestLoop();
-  }
 }
