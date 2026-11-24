@@ -7,7 +7,7 @@
     {
       "name": "Debug (ST-Link)",
       "cwd": "${workspaceFolder}",
-      "executable": "${workspaceFolder}/build/Debug/standard_2026.elf",
+      "executable": "${workspaceFolder}/build/Debug/h7_framework.elf",
       "request": "launch",
       "type": "cortex-debug",
       "servertype": "openocd",
@@ -24,7 +24,7 @@
     {
       "name": "Debug (CMSIS-DAP)",
       "cwd": "${workspaceFolder}",
-      "executable": "${workspaceFolder}/build/Debug/standard_2026.elf",
+      "executable": "${workspaceFolder}/build/Debug/h7_framework.elf",
       "request": "launch",
       "type": "cortex-debug",
       "servertype": "openocd",

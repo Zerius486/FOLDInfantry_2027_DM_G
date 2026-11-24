@@ -8,7 +8,7 @@
       "options": { "cwd": "${workspaceFolder}" },
       "problemMatcher": ["$gcc"],
       "group": { "kind": "build", "isDefault": true },
-      "detail": "编译 Debug 固件（build/Debug/standard_2026.elf）"
+      "detail": "编译 Debug 固件（build/Debug/h7_framework.elf）"
     },
     {
       "label": "Build (Release)",
