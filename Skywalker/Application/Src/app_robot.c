@@ -395,7 +395,10 @@ static void StandardSharedInit(void) {
   if (kStandardGimbalEnabled != 0U || kStandardShootEnabled != 0U) {
     FdcanInit(&hfdcan2, StandardFdcan2RxCallback);
   }
-  if (kStandardChassisEnabled != 0U || kStandardShootEnabled != 0U) {
+  // FDCAN3 现在归 app_chassis_link 的板间链路所有。恢复云台/发射任务时不要把
+  // 这里的 FdcanInit 重新打开，否则会覆盖链路的接收回调。
+  if ((kStandardChassisEnabled != 0U || kStandardShootEnabled != 0U) &&
+      (BOARD_LINK_USE_CAN == 0)) {
     FdcanInit(&hfdcan3, StandardFdcan3RxCallback);
   }
   UartInit(&huart5, Dt7RxCallback);
@@ -932,7 +935,7 @@ __attribute__((unused)) static void LegacyShootTaskLoop(void) {
 uint32_t ChassisTaskInit(void) {
   // 只初始化本任务需要的外设；不调用 StandardSharedInit()，避免电机/IMU/达妙使能。
   UartInit(&huart5, Dt7RxCallback);  // DT7（PD2/SBUS 接口，仅 RX）
-  ChassisLinkInit();                 // UART7（PE8 TX / PE7 RX）
+  ChassisLinkInit();                 // FDCAN3（PD12 RX / PD13 TX）板间链路
   return kStandardChassisPeriodMs;   // 2ms 节拍
 }
 
