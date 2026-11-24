@@ -1,3 +1,9 @@
+// 由旧工程 FOLDInfantry_2027 的 app_standard.c 整体迁移而来，控制逻辑与参数保持不变。
+// 任务分工与旧工程最终版本一致：
+//   Chassis —— 只把 DT7 指令转发给 C 板（C 板跑完整底盘算法）。
+//   Manager / Gimbal / Shoot —— 保持 Legacy* 未启用，框架回落到 app_task.c 的
+//                               weak 空实现；原实现完整保留，去掉 Legacy 前缀即可恢复。
+
 #include "app_task.h"
 
 #include <math.h>

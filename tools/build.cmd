@@ -27,5 +27,9 @@ if errorlevel 1 (
   echo [build] FAILED
   exit /b 1
 )
+<<<<<<< HEAD
 echo [build] done: build\%BUILD_TYPE%\standard_2026.elf
+=======
+echo [build] done: build\%BUILD_TYPE%\h7_framework.elf
+>>>>>>> eb8a459397777fd5599320392feb74743aa7e5cb
 exit /b 0

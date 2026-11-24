@@ -6,16 +6,26 @@ rem  usage: tools\flash.cmd [auto|stlink|dap]
 rem    auto   - try ST-Link first, then CMSIS-DAP (default)
 rem    stlink - ST-Link wired probe only
 rem    dap    - CMSIS-DAP / DAPLink probe only
+<<<<<<< HEAD
 rem  Firmware: build\Debug\standard_2026.elf
+=======
+rem  Firmware: build\Debug\h7_framework.elf
+>>>>>>> eb8a459397777fd5599320392feb74743aa7e5cb
 rem ---------------------------------------------------------------
 
 set "ROOT=%~dp0.."
 set "OCD=C:\Users\freedom\Tools\openocd\bin\openocd.exe"
 set "SCRIPTS=C:\Users\freedom\Tools\openocd\openocd\scripts"
 set "TARGET=target/stm32h7x.cfg"
+<<<<<<< HEAD
 set "ELF=%ROOT%\build\Debug\standard_2026.elf"
 rem OpenOCD 的 -c "program <path> ..." 走 Tcl 求值，反斜杠会被当转义符吞掉，
 rem 所以这里必须换成正斜杠，否则路径损坏导致 Programming Failed。
+=======
+set "ELF=%ROOT%\build\Debug\h7_framework.elf"
+rem OpenOCD evaluates -c "program <path> ..." through Tcl, so backslashes
+rem are treated as escapes. Convert to forward slashes before passing it in.
+>>>>>>> eb8a459397777fd5599320392feb74743aa7e5cb
 set "ELF=%ELF:\=/%"
 set "MODE=%~1"
 if "%MODE%"=="" set "MODE=auto"
