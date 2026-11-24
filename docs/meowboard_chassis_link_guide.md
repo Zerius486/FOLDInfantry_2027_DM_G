@@ -220,7 +220,9 @@ void ChassisTaskLoop(void) {
 1. **编译通过**（0 error，0 warning）。
 2. **示波器/逻辑分析仪看 PE8（UART7_TX）**：应持续看到 921600 波形，每 10ms 一帧 16 字节，
    帧头两字节是 `0x43 0x42`（'C''B'），seq 逐帧 +1。
-3. **联调**：UART7_TX(PE8)→C 板 USART6_RX(PG9)、UART7_RX(PE7)←USART6_TX(PG14)、GND 共地后，
-   C 板应判定链路在线（可从 C 板反馈帧的 `link_online=1` 或 C 板日志确认）。
+3. **联调**：UART7_TX(PE8)→C 板 USART1_RX（PB7，4-pin 口 Pin1）、UART7_RX(PE7)←
+   USART1_TX（PA9，Pin2）、GND 共地（Pin3；Pin4 是 5V，不接）后，C 板应判定链路在线
+   （可从 C 板反馈帧的 `link_online=1` 或 C 板日志确认）。注意 C 板外壳丝印是交叉的：
+   丝印 “UART2” 才是 STM32 USART1 的 4-pin 口。
 4. 动遥控器：C 板四轮随 **左杆**（ch3 前后 / ch2 左右）+ WASD + 拨轮/QE 响应；
    DT7 拔掉后 C 板 100ms 内停车。

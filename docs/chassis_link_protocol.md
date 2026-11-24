@@ -20,11 +20,19 @@
 | 侧 | 端口 | TX | RX |
 |---|---|---|---|
 | 喵板 | UART7 | PE8 | PE7 |
-| C 板 | USART6 | PG14 | PG9 |
-| C 板（备用） | USART1 | PA9 | PB7 |
+| C 板 | **USART1**（4-pin UART1 口，外壳丝印 “UART2”） | PA9 | PB7 |
+| C 板（备用） | USART6（3-pin 口） | PG14 | PG9 |
 
-**交叉接线：** 喵板 UART7_TX(PE8) → C 板 USART6_RX(PG9)；喵板 UART7_RX(PE7) ← C 板
-USART6_TX(PG14)；两板 GND 共地。**TX 对 RX，不能同名直连。**
+**交叉接线（以 C 板固件为准：`app_chassis_link.c` 里 `kChassisLinkUart = {&huart1}`）：**
+
+- 喵板 UART7_TX(PE8) → C 板 USART1_RX（PB7，4-pin 口 **Pin1 RXD**）
+- 喵板 UART7_RX(PE7) ← C 板 USART1_TX（PA9，4-pin 口 **Pin2 TXD**）
+- 两板 GND 共地（Pin3）
+- **Pin4 是 5V，不要接**（两板各自供电）
+
+**TX 对 RX，不能同名直连。** C 板手册明确写了外壳丝印是交叉的：**外壳丝印 UART1 = STM32
+USART6**（3-pin），**外壳丝印 UART2 = STM32 USART1**（4-pin）——按引脚名 PA9/PB7 接最稳，
+不要按外壳丝印找口。
 
 ---
 
@@ -145,5 +153,5 @@ auto_spin  = StandardAutoSpinIsEnabled();   // == SwitchIsUp(sw1)
 > PC12 实际引到 24Pin 扩展口第 19 脚（SPI3_MOSI），不参与 DT7 接收。
 >
 > 为什么不用空闲的 USART2/USART3：它们是 **RS485 差分**（板上有收发器 + DE 脚），
-> 不能直接当 TTL 接到 C 板；UART7 是纯 TTL，且参数（921600 8N1）与 C 板 USART6 完全一致。
+> 不能直接当 TTL 接到 C 板；UART7 是纯 TTL，且参数（921600 8N1）与 C 板 USART1 完全一致。
 > 24Pin 扩展口还引出 UART8（PE0/PE1）与 UART9（PD14/PD15），但本工程未在 CubeMX 中配置。
