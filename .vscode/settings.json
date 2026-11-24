@@ -1,5 +1,20 @@
 {
+    "cmake.cmakePath": "cmake",
+    "cmake.preferredGenerators": [
+        "Ninja"
+    ],
+    "C_Cpp.intelliSenseEngine": "disabled",
+    "stm32cube-ide-clangd.path": "cube",
+    "stm32cube-ide-clangd.arguments": [
+        "starm-clangd",
+        "--query-driver=${env:CUBE_BUNDLE_PATH}/gnu-tools-for-stm32/14.3.1+st.2/bin/arm-none-eabi-gcc*",
+        "--query-driver=${env:CUBE_BUNDLE_PATH}/gnu-tools-for-stm32/14.3.1+st.2/bin/arm-none-eabi-g++*"
+    ],
     "stm32-for-vscode.openOCDPath": "C:\\Users\\freedom\\Tools\\openocd\\bin\\openocd.EXE",
     "stm32-for-vscode.makePath": false,
-    "stm32-for-vscode.armToolchainPath": "C:\\Users\\freedom\\Tools\\arm-gnu-toolchain\\bin"
+    "stm32-for-vscode.armToolchainPath": "C:\\Users\\freedom\\Tools\\arm-gnu-toolchain\\bin",
+    "claudeCode.environmentVariables": [
+        {"name":"ANTHROPIC_BASE_URL","value":"https://xxxx"},
+        {"name":"ANTHROPIC_AUTH_TOKEN","value":"xxxx"}
+    ]
 }
