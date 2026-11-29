@@ -42,7 +42,8 @@ enum {
   kStandardKeyboardMouseEnabled = 1U,
   kStandardRemoteSwitchSafeModeEnabled = 0U,
   // 单机测试掩码：kUnitTestNone = 整车正常运行（当前）。
-  kStandardUnitTestMask = kUnitTestNone,
+  // 临时扫描 DM4310：kUnitTestFdcan 只初始化 FDCAN1/2 并记录收到的标准帧。
+  kStandardUnitTestMask = kUnitTestFdcan,
   kStandardManagerPeriodMs = 10,
   kStandardGimbalPeriodMs = 2,
   kStandardChassisPeriodMs = 2,
@@ -79,6 +80,12 @@ static const float kStandardGimbalYawMotorSign = 1.0f;
 static const float kStandardGimbalYawRcSign = -1.0f;
 static const float kStandardGimbalYawMaxOmegaRadps = 3.0f;
 static const float kStandardGimbalYawDeadband = 0.05f;
+// 云台系 -> 场地系旋转：+1 表示 IMU 正航向对应逆时针。台架确认车往反方向
+// 走时只翻这一个符号。
+static const float kStandardGimbalYawWorldRotationSign = 1.0f;
+// 上电时云台与底盘零点差（rad）。两者上电对齐时保持 0；不对齐时把实测
+// 关节角填进来即可，不需要改底盘板。
+static const float kStandardGimbalYawWorldOffsetRad = 0.0f;
 static const float kStandardGimbalPitchRcSign = -1.0f;  // -1: 右摇杆上推 = pitch 上抬
 static const float kStandardGimbalPitchMinRad = -(float)M_PI / 4.0f;
 static const float kStandardGimbalPitchMaxRad = (float)M_PI / 4.0f;
@@ -139,6 +146,17 @@ typedef struct {
   float pitch_angle;
   float yaw_rate;
   float pitch_rate;
+  float control_dt;
+  Bmi088Status imu_status;
+  bool imu_ready;
+  uint32_t imu_last_tick;
+  // 小陀螺：进入瞬间锁定的场地方向。G 板 IMU 在云台上，若每拍把目标
+  // 跟住实测航向，P 项恒为 0，云台会以约一半车体转速漂移。
+  float auto_spin_target;
+  bool auto_spin_latched;
+  // 发布给 ChassisTask 的 yaw 指令；32 位对齐写入在 Cortex-M7 上是原子的。
+  volatile float yaw_command_rate;
+  volatile bool yaw_command_valid;
 } StandardGimbalState;
 
 typedef struct {
@@ -158,6 +176,9 @@ typedef struct {
   uint32_t keyboard_mouse_last_frame_count;
   volatile bool is_initialized;
   volatile bool is_initializing;
+  // 云台板独立初始化：只开 BMI088/加热，不碰旧单板的 FDCAN2 和达妙。
+  volatile bool is_gimbal_initialized;
+  volatile bool is_gimbal_initializing;
 } StandardApp;
 
 static StandardApp g_standard;
@@ -436,6 +457,142 @@ static void StandardSharedInit(void) {
   g_standard.gimbal_last_tick = osKernelGetTickCount();
   g_standard.is_initialized = true;
   g_standard.is_initializing = false;
+}
+
+// ============================================================================
+// 云台板独立初始化：只开 BMI088/加热，不初始化 FDCAN2、GM6020 和本地达妙。
+// 由 ManagerTaskInit（BelowNormal）调用，300 ms 陀螺标定期间 2 ms 任务仍能抢占。
+// ============================================================================
+static void StandardGimbalSharedInit(void) {
+  if (g_standard.is_gimbal_initialized) {
+    return;
+  }
+
+  g_standard.is_gimbal_initializing = true;
+  g_standard.gimbal.yaw_angle = 0.0f;
+  g_standard.gimbal.target_yaw_angle = 0.0f;
+  g_standard.gimbal.pitch_angle = 0.0f;
+  g_standard.gimbal.yaw_rate = 0.0f;
+  g_standard.gimbal.pitch_rate = 0.0f;
+  g_standard.gimbal.control_dt = 0.0f;
+  g_standard.gimbal.imu_ready = false;
+  g_standard.gimbal.auto_spin_target = 0.0f;
+  g_standard.gimbal.auto_spin_latched = false;
+  g_standard.gimbal.yaw_command_rate = 0.0f;
+  g_standard.gimbal.yaw_command_valid = false;
+
+  g_standard.gimbal.imu_status = Bmi088Init(&g_bmi088, &hspi2);
+  if (g_standard.gimbal.imu_status == kBmi088NoError) {
+    Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
+                     &g_standard_bmi088_heater_pid,
+                     kStandardImuHeaterTargetTemperatureC);
+    g_standard.gimbal.imu_status =
+        Bmi088CalibrateGyroOffset(&g_bmi088, 300U, 1U);
+    g_standard.gimbal.imu_ready =
+        g_standard.gimbal.imu_status == kBmi088NoError;
+  }
+  g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
+  g_standard.gimbal.imu_last_tick = osKernelGetTickCount();
+  // 标定期间收到的 DT7 帧不补算鼠标增量。
+  g_standard.keyboard_mouse_last_frame_count = Dt7FrameCount();
+
+  if (kStandardVisionEnabled != 0U) {
+    UartInit(&huart10, VisionProtocolRxCallback);
+  }
+  if (kStandardRefereeEnabled != 0U) {
+    RefereeInit(&g_referee, &huart1, &huart1);
+  }
+
+  g_standard.is_gimbal_initializing = false;
+  g_standard.is_gimbal_initialized = true;
+}
+
+// 云台航向只用 Z 轴陀螺积分，和旧单板一致；加热片控制跟随本任务 2 ms 节拍。
+static void StandardGimbalImuUpdate(void) {
+  uint32_t now = osKernelGetTickCount();
+  uint32_t elapsed_ms = now - g_standard.gimbal.imu_last_tick;
+  g_standard.gimbal.imu_last_tick = now;
+  g_standard.gimbal.control_dt = (float)elapsed_ms * 0.001f;
+
+  if (!g_standard.gimbal.imu_ready) {
+    return;
+  }
+
+  Bmi088Status status = Bmi088Update(&g_bmi088);
+  if (g_bmi088.is_heater_enabled) {
+    (void)Bmi088HeaterControl(&g_bmi088);
+  }
+  g_standard.gimbal.imu_status = status;
+  if (status != kBmi088NoError) {
+    g_standard.gimbal.imu_ready = false;
+    g_standard.gimbal.yaw_rate = 0.0f;
+    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
+    return;
+  }
+
+  float yaw_rate =
+      kStandardImuYawRateSign * g_bmi088.corrected_gyro[kStandardImuGyroZAxis];
+  g_standard.gimbal.yaw_rate = yaw_rate;
+  g_standard.gimbal.yaw_angle = StandardWrapPi(
+      g_standard.gimbal.yaw_angle + yaw_rate * g_standard.gimbal.control_dt);
+}
+
+// 旧单板云台律的云台部分：绝对航向 P + 实测角速度阻尼。
+// 小陀螺时在进入瞬间锁住当前绝对航向，由 P 环保持；不要每拍把目标跟住实测，
+// 否则 P 项恒为 0、只剩阻尼，云台会以约一半车体转速漂移。
+static void StandardGimbalYawControl(void) {
+  bool vision_control =
+      kStandardVisionEnabled != 0U &&
+      (g_vision_to_gimbal.mode == 1U || g_vision_to_gimbal.mode == 2U);
+
+  if (!g_standard.gimbal.imu_ready && !vision_control) {
+    g_standard.gimbal.yaw_command_rate = 0.0f;
+    g_standard.gimbal.yaw_command_valid = false;
+    return;
+  }
+
+  if (vision_control) {
+    float vision_rate = g_vision_to_gimbal.yaw_velocity;
+    if (vision_rate != vision_rate) {  // NaN
+      vision_rate = 0.0f;
+    }
+    g_standard.gimbal.yaw_command_rate =
+        StandardClamp(vision_rate, -kStandardGimbalYawMaxOmegaRadps,
+                      kStandardGimbalYawMaxOmegaRadps);
+    g_standard.gimbal.yaw_command_valid = true;
+    return;
+  }
+
+  float dt = g_standard.gimbal.control_dt;
+  if (!(dt > 0.0f) || dt > 0.05f) {
+    dt = (float)kStandardGimbalPeriodMs * 0.001f;
+  }
+
+  bool auto_spin = StandardAutoSpinIsEnabled();
+  if (auto_spin && !g_standard.gimbal.auto_spin_latched) {
+    // 进入小陀螺：锁住当前场地方向，而不是每拍跟住实测航向。
+    // 后者会让 P 项恒为 0、只剩 -yaw_rate 阻尼，云台以约一半车体转速漂移。
+    g_standard.gimbal.auto_spin_target = g_standard.gimbal.yaw_angle;
+  }
+  g_standard.gimbal.auto_spin_latched = auto_spin;
+
+  if (auto_spin) {
+    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.auto_spin_target;
+  } else {
+    g_standard.gimbal.target_yaw_angle = StandardWrapPi(
+        g_standard.gimbal.target_yaw_angle +
+        StandardGimbalYawRateCommand() * dt);
+  }
+
+  float yaw_error = StandardWrapPi(
+      g_standard.gimbal.target_yaw_angle - g_standard.gimbal.yaw_angle);
+  float yaw_rate = kStandardGimbalYawMotorSign *
+                   (kStandardGimbalYawFieldKp * yaw_error -
+                    g_standard.gimbal.yaw_rate);
+  g_standard.gimbal.yaw_command_rate =
+      StandardClamp(yaw_rate, -kStandardGimbalYawMaxOmegaRadps,
+                    kStandardGimbalYawMaxOmegaRadps);
+  g_standard.gimbal.yaw_command_valid = true;
 }
 
 static float StandardEstimateChassisPower(void) {
@@ -816,8 +973,11 @@ static void StandardUpdateVisionTx(void) {
   g_gimbal_to_vision.q[1] = 0.0f;
   g_gimbal_to_vision.q[2] = 0.0f;
   g_gimbal_to_vision.q[3] = 0.0f;
-  g_gimbal_to_vision.yaw = g_standard.yaw_motor.state.angle;
-  g_gimbal_to_vision.yaw_velocity = g_standard.yaw_motor.state.omega;
+  // 双板后 yaw 电机在底盘板，云台板用自身 IMU 的绝对航向回传视觉。
+  g_gimbal_to_vision.yaw =
+      g_standard.gimbal.imu_ready ? g_standard.gimbal.yaw_angle : 0.0f;
+  g_gimbal_to_vision.yaw_velocity =
+      g_standard.gimbal.imu_ready ? g_standard.gimbal.yaw_rate : 0.0f;
   g_gimbal_to_vision.pitch = g_standard.pitch_motor.state.angle;
   g_gimbal_to_vision.pitch_velocity = g_standard.pitch_motor.state.omega;
   g_gimbal_to_vision.bullet_speed =
@@ -930,7 +1090,66 @@ __attribute__((unused)) static void LegacyShootTaskLoop(void) {
 // Manager / Gimbal / Shoot 的强钩子已改名 Legacy*，框架自动回落到 app_task.c 的
 // weak 空实现；原底盘控制实现完整保留在 StandardChassisControl() 中，将来恢复时
 // 把 Legacy 前缀去掉、恢复原钩子名即可。
+//
+// 云台 yaw 单独恢复：Manager 只做鼠标/视觉输入和 BMI088 初始化，Gimbal 只做
+// yaw 外环；pitch 和本地达妙仍留在 Legacy 里，不打开 FDCAN2。
 // ============================================================================
+
+uint32_t ManagerTaskInit(void) {
+  if (StandardIsUnitTestMode()) {
+    return UnitTestInit(kStandardUnitTestMask);
+  }
+  if (kStandardGimbalEnabled != 0U) {
+    StandardGimbalSharedInit();
+  }
+  return kStandardManagerPeriodMs;
+}
+
+void ManagerTaskLoop(void) {
+  if (StandardIsUnitTestMode()) {
+    UnitTestLoop();
+    return;
+  }
+  if (kStandardRefereeEnabled != 0U) {
+    RefereeUpdate(&g_referee);
+  }
+  if (!g_standard.is_gimbal_initialized) {
+    return;
+  }
+  StandardUpdateKeyboardMouseInput();
+  if (kStandardVisionEnabled != 0U) {
+    StandardUpdateVisionTx();
+    VisionProtocolTransmitGimbalState();
+  }
+}
+
+uint32_t GimbalTaskInit(void) {
+  return kStandardGimbalPeriodMs;
+}
+
+void GimbalTaskLoop(void) {
+  if (StandardIsUnitTestMode()) {
+    return;
+  }
+  if (kStandardGimbalEnabled == 0U) {
+    return;
+  }
+  if (!g_standard.is_gimbal_initialized) {
+    return;
+  }
+
+  StandardGimbalImuUpdate();
+
+  if (StandardIsSafeMode()) {
+    // DT7 掉线：目标跟住实测航向，恢复时不会突然回打。
+    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
+    g_standard.gimbal.yaw_command_rate = 0.0f;
+    g_standard.gimbal.yaw_command_valid = false;
+    return;
+  }
+
+  StandardGimbalYawControl();
+}
 
 uint32_t ChassisTaskInit(void) {
   // 只初始化本任务需要的外设；不调用 StandardSharedInit()，避免电机/IMU/达妙使能。
@@ -953,17 +1172,49 @@ void ChassisTaskLoop(void) {
   }
   divider = 0U;
 
-  float vx = StandardClamp(-StandardRcNormalize(g_dt7_object.rocker.ch3) -
-                               (float)g_dt7_object.key.w +
-                               (float)g_dt7_object.key.s,
-                           -1.0f, 1.0f);
-  float vy = StandardClamp(StandardRcNormalize(g_dt7_object.rocker.ch2) +
-                               (float)g_dt7_object.key.a -
-                               (float)g_dt7_object.key.d,
-                           -1.0f, 1.0f);
+  // 摇杆是云台系（前=云台前）。先用自己的云台绝对航向旋到场地系；
+  // 0x100 的 vx/vy 仍按"场地意图"解释，底盘板继续用底盘 IMU 做
+  // 场地系->车体系。两次旋转合起来就是云台相对底盘的转角。
+  float vx_gimbal = StandardClamp(
+      -StandardRcNormalize(g_dt7_object.rocker.ch3) -
+          (float)g_dt7_object.key.w + (float)g_dt7_object.key.s,
+      -1.0f, 1.0f);
+  float vy_gimbal = StandardClamp(
+      StandardRcNormalize(g_dt7_object.rocker.ch2) +
+          (float)g_dt7_object.key.a - (float)g_dt7_object.key.d,
+      -1.0f, 1.0f);
   float wz = StandardClamp(
       StandardChassisYawRateCommand() / kStandardMaxOmegaRadps, -1.0f, 1.0f);
 
-  ChassisLinkSendCommand(vx, vy, wz, !StandardIsSafeMode(),
-                         StandardAutoSpinIsEnabled());
+  // 只有底盘板 IMU 就绪时才做云台系->场地系旋转。底盘板 IMU 失效时它会
+  // 退化成车头相对（ψ=0），这里必须同步退化为发原始云台系指令，否则
+  // 两次旋转会重复/错向。用带临界区的 getter 取最后一份 0x112。
+  ChassisYawFeedback yaw_feedback;
+  (void)ChassisLinkGetYawFeedback(&yaw_feedback);
+  float yaw_world = 0.0f;
+  if (g_standard.is_gimbal_initialized && g_standard.gimbal.imu_ready &&
+      yaw_feedback.chassis_imu_ready) {
+    yaw_world = kStandardGimbalYawWorldRotationSign *
+                    g_standard.gimbal.yaw_angle +
+                kStandardGimbalYawWorldOffsetRad;
+  }
+  float vx = cosf(yaw_world) * vx_gimbal - sinf(yaw_world) * vy_gimbal;
+  float vy = sinf(yaw_world) * vx_gimbal + cosf(yaw_world) * vy_gimbal;
+  // 旋转后矢量可能超过 1：按幅值归一化，保持方向且不超过 0x100 量程。
+  float magnitude = sqrtf(vx * vx + vy * vy);
+  if (magnitude > 1.0f) {
+    vx /= magnitude;
+    vy /= magnitude;
+  }
+
+  bool safe = StandardIsSafeMode();
+  ChassisLinkSendCommand(vx, vy, wz, !safe, StandardAutoSpinIsEnabled());
+
+  float yaw_rate = 0.0f;
+  bool yaw_enable = false;
+  if (g_standard.is_gimbal_initialized && g_standard.gimbal.yaw_command_valid) {
+    yaw_rate = g_standard.gimbal.yaw_command_rate;
+    yaw_enable = !safe;
+  }
+  ChassisLinkSendYawCommand(yaw_rate, yaw_enable);
 }
