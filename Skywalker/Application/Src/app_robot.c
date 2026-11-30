@@ -213,6 +213,7 @@ float g_standard_pitch_p2_down_limit = -0.289f;
 
 typedef enum {
   kStandardPitchModeIdle = 0,
+  kStandardPitchModeFoldingAlign,
   kStandardPitchModeFolding,
   kStandardPitchModeFolded,
   kStandardPitchModeUnfolding,
@@ -806,15 +807,15 @@ static void StandardGimbalPitchUpdate(void) {
           if (g_standard_pitch_mode == kStandardPitchModeIdle ||
               g_standard_pitch_mode == kStandardPitchModeUnfolded ||
               g_standard_pitch_mode == kStandardPitchModeUnfolding) {
-            g_standard_pitch_mode = kStandardPitchModeFolding;
-            g_standard_pitch_transition_progress =
-                StandardPitchProgressFromP2();
+            // 折叠前先回正：P1 保持展开位，P2 先回正前。
+            g_standard_pitch_mode = kStandardPitchModeFoldingAlign;
             g_standard_pitch_step_start_tick = now;
           }
         } else if (sw_mid) {
           if (g_standard_pitch_mode == kStandardPitchModeIdle ||
               g_standard_pitch_mode == kStandardPitchModeFolded ||
-              g_standard_pitch_mode == kStandardPitchModeFolding) {
+              g_standard_pitch_mode == kStandardPitchModeFolding ||
+              g_standard_pitch_mode == kStandardPitchModeFoldingAlign) {
             g_standard_pitch_mode = kStandardPitchModeUnfolding;
             g_standard_pitch_transition_progress =
                 StandardPitchProgressFromP2();
@@ -867,6 +868,11 @@ static void StandardGimbalPitchUpdate(void) {
   float p1_desired = g_standard_pitch_p1_cmd;
   float p2_desired = g_standard_pitch_p2_cmd;
   switch (g_standard_pitch_mode) {
+    case kStandardPitchModeFoldingAlign:
+      // 折叠前回正：P1 保持展开，P2 收到正前。
+      p1_desired = g_standard_pitch_p1_unfolded;
+      p2_desired = g_standard_pitch_p2_forward;
+      break;
     case kStandardPitchModeFolding:
     case kStandardPitchModeUnfolding: {
       float s = g_standard_pitch_transition_progress;
@@ -910,6 +916,13 @@ static void StandardGimbalPitchUpdate(void) {
       kStandardPitchModeToleranceRad;
 
   switch (g_standard_pitch_mode) {
+    case kStandardPitchModeFoldingAlign:
+      if (p1_reached && p2_reached) {
+        g_standard_pitch_mode = kStandardPitchModeFolding;
+        g_standard_pitch_transition_progress = 0.0f;
+        g_standard_pitch_step_start_tick = now;
+      }
+      break;
     case kStandardPitchModeFolding:
       if (g_standard_pitch_transition_progress >= 1.0f && p1_reached &&
           p2_reached) {
@@ -926,7 +939,8 @@ static void StandardGimbalPitchUpdate(void) {
       break;
   }
 
-  if ((g_standard_pitch_mode == kStandardPitchModeFolding ||
+  if ((g_standard_pitch_mode == kStandardPitchModeFoldingAlign ||
+       g_standard_pitch_mode == kStandardPitchModeFolding ||
        g_standard_pitch_mode == kStandardPitchModeUnfolding) &&
       (uint32_t)(now - g_standard_pitch_step_start_tick) >
           (uint32_t)kStandardPitchModeTimeoutMs) {
