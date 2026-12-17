@@ -1,8 +1,10 @@
-// 由旧工程 FOLDInfantry_2027 的 app_standard.c 整体迁移而来，控制逻辑与参数保持不变。
-// 任务分工与旧工程最终版本一致：
+// 由旧工程迁移；当前双板 Yaw 使用速度级联控制，旧单板路径仅保留作历史参考。
+// 任务分工：
 //   Chassis —— 只把 DT7 指令转发给 C 板（C 板跑完整底盘算法）。
-//   Manager / Gimbal / Shoot —— 保持 Legacy* 未启用，框架回落到 app_task.c 的
-//                               weak 空实现；原实现完整保留，去掉 Legacy 前缀即可恢复。
+//   Gimbal  —— BMI088 航向 + yaw 指令计算 + P1/P2 pitch 折叠/展开状态机。
+//   Shoot   —— FDCAN3 上的两个 M3508 摩擦轮 + 一个 M2006 拨弹盘。
+//   Manager —— 键鼠输入、BMI088 初始化。
+// 旧单板实现保留为 Legacy*，没有挂到任务槽位。
 
 #include "app_task.h"
 
@@ -11,7 +13,9 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "alg_gimbal_translation.h"
 #include "alg_lpf.h"
+#include "alg_yaw_velocity.h"
 #include "app_chassis_link.h"
 #include "app_protocol.h"
 #include "app_referee.h"
@@ -20,6 +24,7 @@
 #include "cmsis_os2.h"
 #include "app_unit_test.h"
 #include "dev_bmi088.h"
+#include "dev_bmi088_yaw.h"
 #include "dev_dji_dt7.h"
 #include "dev_dji_motor.h"
 #include "dev_dm_motor.h"
@@ -34,7 +39,7 @@
 enum {
   // 1U: 接入裁判系统；0U: 不接入裁判系统，使用本文件内默认参数。
   kStandardRefereeEnabled = 0U,
-  // 只接底盘时先关闭云台、发射和视觉链路，只跑DT7 + FDCAN3底盘。
+  // 只接底盘时先关闭云台、发射和视觉链路，只跑 DT7 + FDCAN1 板间链路。
   kStandardChassisEnabled = 1U,
   kStandardGimbalEnabled = 1U,
   kStandardShootEnabled = 1U,
@@ -57,11 +62,12 @@ enum {
   kStandardDmEnableBootWindowMs = 1000,   // 上电后在这个窗口内每拍补发使能帧
   kStandardDmEnableRetryPeriodMs = 100,   // 反馈丢失后补发使能的周期
   kStandardDmFeedbackTimeoutMs = 500,     // 达妙反馈超时判定
-  // GM6020 pitch 挂在哪条 CAN 上：
-  //   0 = FDCAN2（当前接线：与摩擦轮反馈 0x201/0x202、达妙 yaw 共用）
-  //   1 = FDCAN1（pitch 独占：PD0=RX / PD1=TX，1Mbps，反馈 0x20B、控制 0x2FE）
-  //   ⚠ 改成 1 之前先把电机接到 FDCAN1 引脚并接好 120Ω 终端电阻，否则 pitch 直接失效。
-  kStandardPitchOnFdcan1 = 1,
+  // 旧 GM6020 pitch 的 CAN 选择（只影响当前未启用的 Legacy 路径）：
+  //   0 = FDCAN2
+  //   1 = FDCAN1（反馈 0x20B、控制 0x2FE）
+  //   ⚠ FDCAN1 已归板间链路专用，这里必须保持 0；恢复 Legacy 路径前
+  //     还要先把旧 GM6020 pitch 和 P1/P2 的 CAN2 回调合并，否则会互相覆盖。
+  kStandardPitchOnFdcan1 = 0,
 };
 
 static const float kStandardChassisRadiusM = 0.15f;
@@ -74,13 +80,13 @@ static const float kStandardChassisYawRateFeedbackKp = 0.5f;
 static const float kStandardChassisAutoSpinOmegaRadps = 4.0f;
 static const float kStandardChassisYawWheelDeadband = 0.05f;
 static const float kStandardImuYawRateSign = 1.0f;
-static const float kStandardGimbalYawFieldKp = 6.0f;
-static const float kStandardGimbalYawMotorSign = 1.0f;
+static const float kLegacyGimbalYawFieldKp = 6.0f;
+static const float kLegacyGimbalYawMotorSign = 1.0f;
 static const float kStandardGimbalYawRcSign = -1.0f;
 static const float kStandardGimbalYawMaxOmegaRadps = 3.0f;
 static const float kStandardGimbalYawDeadband = 0.05f;
-// 云台系 -> 场地系旋转：+1 表示 IMU 正航向对应逆时针。台架确认车往反方向
-// 走时只翻这一个符号。
+// 实车标定确认：G 板原始 Z 陀螺与 C 板同为俯视逆时针为正，直接作为场地系
+// 转角参与平移投影；不改变陀螺积分、拨轮、云台 Yaw/Pitch 或 C 板方向定义。
 static const float kStandardGimbalYawWorldRotationSign = 1.0f;
 // 上电时云台与底盘零点差（rad）。两者上电对齐时保持 0；不对齐时把实测
 // 关节角填进来即可，不需要改底盘板。
@@ -153,9 +159,9 @@ typedef struct {
   // 跟住实测航向，P 项恒为 0，云台会以约一半车体转速漂移。
   float auto_spin_target;
   bool auto_spin_latched;
-  // 发布给 ChassisTask 的 yaw 指令；32 位对齐写入在 Cortex-M7 上是原子的。
-  volatile float yaw_command_rate;
-  volatile bool yaw_command_valid;
+  float yaw_command_rate;  // direct joint-rate diagnostic, written by sender
+  // Translation follows readable G-IMU samples, not stationary-calibration ready.
+  GimbalTranslationHeading translation_heading;
 } StandardGimbalState;
 
 typedef struct {
@@ -181,7 +187,12 @@ typedef struct {
 } StandardApp;
 
 static StandardApp g_standard;
+Bmi088YawObject g_imu_yaw; // nonblocking calibration and persistent diagnostics
 static Lpf1stObject g_standard_pitch_speed_lpf;  // pitch 速度反馈低通
+
+// Direct manual joint velocity; neither board IMU participates in Yaw control.
+static const float kStandardMouseYawPendingMaxRad = 0.35f;
+static float g_yaw_pending_mouse_delta;  // Manager produces, sender consumes
 
 // ============================================================================
 // 云台 pitch（P1 肩 / P2 肘）正式控制：Gimbal 任务内 2 ms 运行
@@ -261,8 +272,9 @@ static float StandardApplyDeadband(float value, float deadband) {
   return value;
 }
 
+// 小陀螺：SW2 上位。SW1 已改作 pitch 折叠/展开，不能再兼任小陀螺。
 static bool StandardAutoSpinIsEnabled(void) {
-  return SwitchIsUp(g_dt7_object.rocker.sw1);
+  return SwitchIsUp(g_dt7_object.rocker.sw2);
 }
 
 static float StandardWrapPi(float angle) {
@@ -287,9 +299,20 @@ static void StandardUpdateKeyboardMouseInput(void) {
   }
   g_standard.keyboard_mouse_last_frame_count = frame_count;
 
-  g_standard.gimbal.target_yaw_angle = StandardWrapPi(
-      g_standard.gimbal.target_yaw_angle +
-      (float)g_dt7_object.mouse.x * kStandardMouseYawRadPerCount);
+  if ((uint32_t)(osKernelGetTickCount() - Dt7LastUpdateTick()) >
+      (uint32_t)kStandardDt7OfflineTimeoutMs) {
+    return;
+  }
+  // Publish mouse increments for the direct 100 Hz sender.
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  g_yaw_pending_mouse_delta = StandardClamp(
+      g_yaw_pending_mouse_delta +
+          (float)g_dt7_object.mouse.x * kStandardMouseYawRadPerCount,
+      -kStandardMouseYawPendingMaxRad, kStandardMouseYawPendingMaxRad);
+  if (primask == 0U) {
+    __enable_irq();
+  }
   g_standard.gimbal.pitch_angle -=
       (float)g_dt7_object.mouse.y * kStandardMousePitchRadPerCount;
 }
@@ -298,7 +321,8 @@ static float StandardChassisYawRateCommand(void) {
   float wheel_input = StandardApplyDeadband(
       StandardRcNormalize(g_dt7_object.rocker.wheel),
       kStandardChassisYawWheelDeadband);
-  float yaw_input = -wheel_input - (float)g_dt7_object.key.q +
+  // 实车反馈拨轮反向：只翻转拨轮项，不改 Q/E、小陀螺或云台 Yaw。
+  float yaw_input = wheel_input - (float)g_dt7_object.key.q +
                     (float)g_dt7_object.key.e;
   float yaw_rate =
       StandardClamp(yaw_input, -1.0f, 1.0f) * kStandardMaxOmegaRadps;
@@ -307,7 +331,7 @@ static float StandardChassisYawRateCommand(void) {
 }
 
 static float StandardGimbalYawRateCommand(void) {
-  float yaw_input = StandardApplyDeadband(
+  float yaw_input = YawRescaledDeadband(
       StandardRcNormalize(g_dt7_object.rocker.ch0),
       kStandardGimbalYawDeadband);
   float yaw_rate =
@@ -468,8 +492,10 @@ static void StandardSharedInit(void) {
   if (kStandardGimbalEnabled != 0U || kStandardShootEnabled != 0U) {
     FdcanInit(&hfdcan2, StandardFdcan2RxCallback);
   }
-  // FDCAN3 现在归 app_chassis_link 的板间链路所有。恢复云台/发射任务时不要把
-  // 这里的 FdcanInit 重新打开，否则会覆盖链路的接收回调。
+  // FDCAN1 现在归 app_chassis_link 的板间链路所有。恢复云台/发射任务时不要
+  // 在 FDCAN1 上重新 FdcanInit，否则会覆盖链路的接收回调。FDCAN3 归正式发射
+  // 任务所有；下面这段只在 BOARD_LINK_USE_CAN == 0（UART 回退）时给旧底盘/
+  // 发射使用，届时会与 StandardShootInit() 抢 CAN3，不应同时启用。
   if ((kStandardChassisEnabled != 0U || kStandardShootEnabled != 0U) &&
       (BOARD_LINK_USE_CAN == 0)) {
     FdcanInit(&hfdcan3, StandardFdcan3RxCallback);
@@ -513,7 +539,7 @@ static void StandardSharedInit(void) {
 
 // ============================================================================
 // 云台板独立初始化：只开 BMI088/加热，不初始化 FDCAN2、GM6020 和本地达妙。
-// 由 ManagerTaskInit（BelowNormal）调用，300 ms 陀螺标定期间 2 ms 任务仍能抢占。
+// 由 ManagerTaskInit（BelowNormal）初始化芯片；标定在 Gimbal 任务中逐拍执行。
 // ============================================================================
 static void StandardGimbalSharedInit(void) {
   if (g_standard.is_gimbal_initialized) {
@@ -531,20 +557,19 @@ static void StandardGimbalSharedInit(void) {
   g_standard.gimbal.auto_spin_target = 0.0f;
   g_standard.gimbal.auto_spin_latched = false;
   g_standard.gimbal.yaw_command_rate = 0.0f;
-  g_standard.gimbal.yaw_command_valid = false;
+  g_standard.gimbal.translation_heading = (GimbalTranslationHeading){0};
 
   g_standard.gimbal.imu_status = Bmi088Init(&g_bmi088, &hspi2);
   if (g_standard.gimbal.imu_status == kBmi088NoError) {
     Bmi088HeaterInit(&g_bmi088, &htim3, TIM_CHANNEL_4,
                      &g_standard_bmi088_heater_pid,
                      kStandardImuHeaterTargetTemperatureC);
-    g_standard.gimbal.imu_status =
-        Bmi088CalibrateGyroOffset(&g_bmi088, 300U, 1U);
-    g_standard.gimbal.imu_ready =
-        g_standard.gimbal.imu_status == kBmi088NoError;
   }
   g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
   g_standard.gimbal.imu_last_tick = osKernelGetTickCount();
+  Bmi088YawInit(&g_imu_yaw, g_standard.gimbal.imu_last_tick,
+                 kStandardImuGyroZAxis, kStandardImuYawRateSign);
+  if (g_bmi088.is_inited) g_standard.gimbal.imu_status = g_imu_yaw.status;
   // 标定期间收到的 DT7 帧不补算鼠标增量。
   g_standard.keyboard_mouse_last_frame_count = Dt7FrameCount();
 
@@ -566,85 +591,40 @@ static void StandardGimbalImuUpdate(void) {
   g_standard.gimbal.imu_last_tick = now;
   g_standard.gimbal.control_dt = (float)elapsed_ms * 0.001f;
 
-  if (!g_standard.gimbal.imu_ready) {
-    return;
-  }
+  // Poll even while uncalibrated: each stable window can recover readiness.
+  Bmi088YawUpdate(&g_imu_yaw, &g_bmi088, now);
+  g_standard.gimbal.imu_status = g_imu_yaw.status;
+  g_standard.gimbal.imu_ready = g_imu_yaw.ready;
+  g_standard.gimbal.yaw_angle = g_imu_yaw.angle;
+  g_standard.gimbal.yaw_rate = g_imu_yaw.rate;
 
-  Bmi088Status status = Bmi088Update(&g_bmi088);
-  if (g_bmi088.is_heater_enabled) {
-    (void)Bmi088HeaterControl(&g_bmi088);
-  }
-  g_standard.gimbal.imu_status = status;
-  if (status != kBmi088NoError) {
-    g_standard.gimbal.imu_ready = false;
-    g_standard.gimbal.yaw_rate = 0.0f;
-    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
-    return;
-  }
-
-  float yaw_rate =
-      kStandardImuYawRateSign * g_bmi088.corrected_gyro[kStandardImuGyroZAxis];
-  g_standard.gimbal.yaw_rate = yaw_rate;
-  g_standard.gimbal.yaw_angle = StandardWrapPi(
-      g_standard.gimbal.yaw_angle + yaw_rate * g_standard.gimbal.control_dt);
+  // A real G rotation can keep the old stationary calibration pending forever.
+  // Track translation from the readable sample regardless of that ready flag;
+  // never replace this angle with the calibration estimator's initial zero.
+  bool sample_available = g_bmi088.is_inited &&
+      g_imu_yaw.phase != kBmi088YawReadFault &&
+      g_imu_yaw.phase != kBmi088YawTimingFault;
+  GimbalTranslationTrackImu(&g_standard.gimbal.translation_heading,
+      kStandardImuYawRateSign * g_bmi088.corrected_gyro[kStandardImuGyroZAxis],
+      g_standard.gimbal.control_dt, sample_available);
 }
 
-// 旧单板云台律的云台部分：绝对航向 P + 实测角速度阻尼。
-// 小陀螺时在进入瞬间锁住当前绝对航向，由 P 环保持；不要每拍把目标跟住实测，
-// 否则 P 项恒为 0、只剩阻尼，云台会以约一半车体转速漂移。
-static void StandardGimbalYawControl(void) {
-  bool vision_control =
-      kStandardVisionEnabled != 0U &&
-      (g_vision_to_gimbal.mode == 1U || g_vision_to_gimbal.mode == 2U);
 
-  if (!g_standard.gimbal.imu_ready && !vision_control) {
-    g_standard.gimbal.yaw_command_rate = 0.0f;
-    g_standard.gimbal.yaw_command_valid = false;
-    return;
-  }
+// The only mechanism condition is Pitch unfolded; otherwise send joint zero.
+static bool StandardPitchYawAllowed(void) {
+  return g_standard_pitch_mode == kStandardPitchModeUnfolded;
+}
 
-  if (vision_control) {
-    float vision_rate = g_vision_to_gimbal.yaw_velocity;
-    if (vision_rate != vision_rate) {  // NaN
-      vision_rate = 0.0f;
-    }
-    g_standard.gimbal.yaw_command_rate =
-        StandardClamp(vision_rate, -kStandardGimbalYawMaxOmegaRadps,
-                      kStandardGimbalYawMaxOmegaRadps);
-    g_standard.gimbal.yaw_command_valid = true;
-    return;
-  }
-
-  float dt = g_standard.gimbal.control_dt;
-  if (!(dt > 0.0f) || dt > 0.05f) {
-    dt = (float)kStandardGimbalPeriodMs * 0.001f;
-  }
-
-  bool auto_spin = StandardAutoSpinIsEnabled();
-  if (auto_spin && !g_standard.gimbal.auto_spin_latched) {
-    // 进入小陀螺：锁住当前场地方向，而不是每拍跟住实测航向。
-    // 后者会让 P 项恒为 0、只剩 -yaw_rate 阻尼，云台以约一半车体转速漂移。
-    g_standard.gimbal.auto_spin_target = g_standard.gimbal.yaw_angle;
-  }
-  g_standard.gimbal.auto_spin_latched = auto_spin;
-
-  if (auto_spin) {
-    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.auto_spin_target;
-  } else {
-    g_standard.gimbal.target_yaw_angle = StandardWrapPi(
-        g_standard.gimbal.target_yaw_angle +
-        StandardGimbalYawRateCommand() * dt);
-  }
-
-  float yaw_error = StandardWrapPi(
-      g_standard.gimbal.target_yaw_angle - g_standard.gimbal.yaw_angle);
-  float yaw_rate = kStandardGimbalYawMotorSign *
-                   (kStandardGimbalYawFieldKp * yaw_error -
-                    g_standard.gimbal.yaw_rate);
-  g_standard.gimbal.yaw_command_rate =
-      StandardClamp(yaw_rate, -kStandardGimbalYawMaxOmegaRadps,
-                    kStandardGimbalYawMaxOmegaRadps);
-  g_standard.gimbal.yaw_command_valid = true;
+static float StandardManualYawRate(void) {
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  float mouse_delta = g_yaw_pending_mouse_delta;
+  g_yaw_pending_mouse_delta = 0.0f;
+  if (primask == 0U) __enable_irq();
+  if (!StandardPitchYawAllowed()) return 0.0f;
+  float dt = (float)(kStandardChassisPeriodMs * kStandardChassisLinkDivider) * 0.001f;
+  return StandardClamp(StandardGimbalYawRateCommand() + mouse_delta / dt,
+      -kStandardGimbalYawMaxOmegaRadps, kStandardGimbalYawMaxOmegaRadps);
 }
 
 // ============================================================================
@@ -691,14 +671,17 @@ static float StandardPitchProgressFromP2(void) {
 
 // FDCAN2 接收：P1 主 ID 0x11，P2 主 ID 0x12。
 static void StandardDmPitchRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
-  if (rx_buffer == NULL) {
+  if (rx_buffer == NULL ||
+      g_fdcan_object[1].rx_header.DataLength != FDCAN_DLC_BYTES_8) {
     return;
   }
   uint32_t now = osKernelGetTickCount();
-  if (std_id == (uint32_t)kStandardPitchP1MasterId) {
+  if (std_id == (uint32_t)kStandardPitchP1MasterId &&
+      (rx_buffer[0] & 0x0FU) == (uint8_t)kStandardPitchP1Id) {
     DmMotorUpdate(&g_standard_pitch_p1, rx_buffer);
     g_standard_pitch_p1_last_rx_tick = now;
-  } else if (std_id == (uint32_t)kStandardPitchP2MasterId) {
+  } else if (std_id == (uint32_t)kStandardPitchP2MasterId &&
+             (rx_buffer[0] & 0x0FU) == (uint8_t)kStandardPitchP2Id) {
     DmMotorUpdate(&g_standard_pitch_p2, rx_buffer);
     g_standard_pitch_p2_last_rx_tick = now;
   }
@@ -758,7 +741,13 @@ static void StandardGimbalPitchUpdate(void) {
     g_standard_pitch_last_enable_tick = now;
   }
 
-  if (!p1_alive || !p2_alive) {
+  // 未收到两路新鲜、已使能的正常反馈，不能沿用上一次的展开许可。
+  if (lost || g_standard_pitch_p1.state.error_code != 1U ||
+      g_standard_pitch_p2.state.error_code != 1U) {
+    g_standard_pitch_mode = kStandardPitchModeIdle;
+    g_standard_pitch_switch_armed = false;
+    g_standard_pitch_hold_prev = false;
+    g_standard_pitch_initialized = false;  // 恢复后从实测角保持，不追旧目标。
     return;
   }
 
@@ -768,11 +757,6 @@ static void StandardGimbalPitchUpdate(void) {
     g_standard_pitch_p1.state.given_angle = g_standard_pitch_p1_cmd;
     g_standard_pitch_p2.state.given_angle = g_standard_pitch_p2_cmd;
     g_standard_pitch_initialized = true;
-  }
-
-  if (g_standard_pitch_p1.state.error_code >= 8U ||
-      g_standard_pitch_p2.state.error_code >= 8U) {
-    return;
   }
 
   const float dt = (float)kStandardGimbalPeriodMs * 0.001f;
@@ -790,37 +774,36 @@ static void StandardGimbalPitchUpdate(void) {
     bool sw_mid = SwitchIsMid(g_dt7_object.rocker.sw1);
     bool sw_down = SwitchIsDown(g_dt7_object.rocker.sw1);
 
+    // SW1：下=折叠，中=展开，上=展开并启动发射（发射由 Shoot 任务直接读 SW1）。
     if (sw_down) {
-      // 下位：保持/安全位，同时作为模式解锁。
       g_standard_pitch_switch_armed = true;
       if (!g_standard_pitch_hold_prev) {
-        g_standard_pitch_mode = kStandardPitchModeIdle;
+        // 只在刚拨到下的那一下触发，避免每拍重启动过渡。
         g_standard_pitch_transition_fault = false;
-        g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
-        g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
+        if (g_standard_pitch_mode == kStandardPitchModeUnfolded ||
+            g_standard_pitch_mode == kStandardPitchModeUnfolding) {
+          // 折叠前先回正：P1 保持展开位，P2 先回正前。
+          g_standard_pitch_mode = kStandardPitchModeFoldingAlign;
+          g_standard_pitch_step_start_tick = now;
+        } else if (g_standard_pitch_mode == kStandardPitchModeIdle) {
+          // 上电/故障恢复后位姿未知：先保持，下位只作为解锁。
+          g_standard_pitch_p1_cmd = g_standard_pitch_p1.state.angle;
+          g_standard_pitch_p2_cmd = g_standard_pitch_p2.state.angle;
+        }
+        // Folded/Folding/FoldingAlign：保持当前，继续折叠。
       }
       g_standard_pitch_hold_prev = true;
     } else {
       g_standard_pitch_hold_prev = false;
-      if (g_standard_pitch_switch_armed) {
-        if (sw_up) {
-          if (g_standard_pitch_mode == kStandardPitchModeIdle ||
-              g_standard_pitch_mode == kStandardPitchModeUnfolded ||
-              g_standard_pitch_mode == kStandardPitchModeUnfolding) {
-            // 折叠前先回正：P1 保持展开位，P2 先回正前。
-            g_standard_pitch_mode = kStandardPitchModeFoldingAlign;
-            g_standard_pitch_step_start_tick = now;
-          }
-        } else if (sw_mid) {
-          if (g_standard_pitch_mode == kStandardPitchModeIdle ||
-              g_standard_pitch_mode == kStandardPitchModeFolded ||
-              g_standard_pitch_mode == kStandardPitchModeFolding ||
-              g_standard_pitch_mode == kStandardPitchModeFoldingAlign) {
-            g_standard_pitch_mode = kStandardPitchModeUnfolding;
-            g_standard_pitch_transition_progress =
-                StandardPitchProgressFromP2();
-            g_standard_pitch_step_start_tick = now;
-          }
+      if (g_standard_pitch_switch_armed && (sw_mid || sw_up)) {
+        if (g_standard_pitch_mode == kStandardPitchModeIdle ||
+            g_standard_pitch_mode == kStandardPitchModeFolded ||
+            g_standard_pitch_mode == kStandardPitchModeFolding ||
+            g_standard_pitch_mode == kStandardPitchModeFoldingAlign) {
+          g_standard_pitch_mode = kStandardPitchModeUnfolding;
+          g_standard_pitch_transition_progress =
+              StandardPitchProgressFromP2();
+          g_standard_pitch_step_start_tick = now;
         }
       }
     }
@@ -1155,8 +1138,8 @@ static void StandardGimbalControl(void) {
     float yaw_error =
         StandardWrapPi(g_standard.gimbal.target_yaw_angle - chassis_yaw);
     g_standard.gimbal.yaw_rate =
-        kStandardGimbalYawMotorSign *
-        (kStandardGimbalYawFieldKp * yaw_error -
+        kLegacyGimbalYawMotorSign *
+        (kLegacyGimbalYawFieldKp * yaw_error -
          g_standard.chassis.yaw_rate);
 
     g_standard.gimbal.pitch_rate = StandardGimbalPitchRateCommand();
@@ -1455,10 +1438,162 @@ __attribute__((unused)) static void LegacyShootTaskLoop(void) {
 }
 
 // ============================================================================
+// 发射（正式）：FDCAN3（PD12 RX / PD13 TX）
+//   摩擦轮 M3508 #1：反馈 0x201，控制 0x200 第 1 路
+//   摩擦轮 M3508 #2：反馈 0x202，控制 0x200 第 2 路
+//   拨弹盘 M2006 #5：反馈 0x205，控制 0x1FF 第 1 路
+// SW1 上位直接启动三个电机；中/下位停转；DT7 掉线自动停。
+// 拨弹盘转速持续接近 0 视为堵转：反转一小段时间退弹，再恢复正转。
+// ============================================================================
+static DjiMotor g_standard_shoot_friction[2];
+static DjiMotor g_standard_shoot_feed;
+static uint32_t g_standard_shoot_feed_last_rx_tick;
+static bool g_standard_shoot_initialized;
+
+typedef enum {
+  kStandardShootFeedNormal = 0,
+  kStandardShootFeedReverse,
+} StandardShootFeedState;
+
+static StandardShootFeedState g_standard_shoot_feed_state;
+static uint32_t g_standard_shoot_feed_stall_tick;
+static uint32_t g_standard_shoot_feed_reverse_tick;
+
+// 堵转判定/退弹参数，按实车再调。
+static const float kStandardShootFeedStallOmegaRadps = 100.0f;
+static const uint32_t kStandardShootFeedStallMs = 500U;
+static const float kStandardShootFeedReverseOmegaRadps = 300.0f;
+static const uint32_t kStandardShootFeedReverseMs = 300U;
+static const uint32_t kStandardShootFeedbackTimeoutMs = 100U;
+
+static void StandardShootCanRxCallback(uint32_t std_id, uint8_t *rx_buffer) {
+  if (rx_buffer == NULL) {
+    return;
+  }
+  if (std_id == 0x201U) {
+    DjiMotorUpdate(&g_standard_shoot_friction[0], rx_buffer);
+  } else if (std_id == 0x202U) {
+    DjiMotorUpdate(&g_standard_shoot_friction[1], rx_buffer);
+  } else if (std_id == 0x205U) {
+    DjiMotorUpdate(&g_standard_shoot_feed, rx_buffer);
+    g_standard_shoot_feed_last_rx_tick = osKernelGetTickCount();
+  }
+}
+
+static void StandardShootInit(void) {
+  // 参数沿用旧发射模块。
+  static PidConfig m2006_speed_pid = {
+      .kp = 1.515502929687f,
+      .ki = 1.165771484375f,
+      .kd = 0.0f,
+      .sampling_time = 0.002f,
+      .is_antiwindup_enabled = true,
+      .output_max = 5.0f,
+      .integral_max = 6.103515625f,
+  };
+  static PidConfig m3508_speed_pid = {
+      .kp = 0.5515502929687f,
+      .ki = 0.0f,
+      .kd = 0.0f,
+      .sampling_time = 0.002f,
+      .is_antiwindup_enabled = true,
+      .output_max = 14.6484375f,
+      .integral_max = 6.103515625f,
+  };
+
+  FdcanInit(&hfdcan3, StandardShootCanRxCallback);
+
+  DjiMotorInit(&g_standard_shoot_friction[0], kDjiMotorM3508,
+               kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
+  DjiMotorInit(&g_standard_shoot_friction[1], kDjiMotorM3508,
+               kDjiMotorModeSpeed, &m3508_speed_pid, NULL);
+  DjiMotorInit(&g_standard_shoot_feed, kDjiMotorM2006, kDjiMotorModeSpeed,
+               &m2006_speed_pid, NULL);
+
+  g_standard_shoot_feed_last_rx_tick = 0U;
+  g_standard_shoot_feed_state = kStandardShootFeedNormal;
+  g_standard_shoot_feed_stall_tick = 0U;
+  g_standard_shoot_feed_reverse_tick = 0U;
+  g_standard_shoot_initialized = true;
+}
+
+static void StandardShootUpdate(void) {
+  uint32_t now = osKernelGetTickCount();
+  // 测试阶段直接当开关用：SW1 上位就转，中/下位停，DT7 掉线停。
+  bool shoot_on =
+      SwitchIsUp(g_dt7_object.rocker.sw1) && !StandardIsSafeMode();
+
+  g_standard_shoot_friction[0].state.given_omega =
+      shoot_on ? -kStandardFrictionOmegaRadps : 0.0f;
+  g_standard_shoot_friction[1].state.given_omega =
+      shoot_on ? kStandardFrictionOmegaRadps : 0.0f;
+
+  float feed_target = 0.0f;
+  if (shoot_on) {
+    bool feedback_alive =
+        g_standard_shoot_feed_last_rx_tick != 0U &&
+        (uint32_t)(now - g_standard_shoot_feed_last_rx_tick) <=
+            kStandardShootFeedbackTimeoutMs;
+    switch (g_standard_shoot_feed_state) {
+      case kStandardShootFeedNormal:
+        feed_target = kStandardBulletFeedOmegaRadps;
+        // 正常上弹时转速应接近目标；持续接近 0 视为堵转。
+        if (feedback_alive &&
+            fabsf(g_standard_shoot_feed.state.omega) <
+                kStandardShootFeedStallOmegaRadps) {
+          if (g_standard_shoot_feed_stall_tick == 0U) {
+            g_standard_shoot_feed_stall_tick = now;
+          } else if ((uint32_t)(now - g_standard_shoot_feed_stall_tick) >=
+                     kStandardShootFeedStallMs) {
+            g_standard_shoot_feed_state = kStandardShootFeedReverse;
+            g_standard_shoot_feed_reverse_tick = now;
+            g_standard_shoot_feed_stall_tick = 0U;
+          }
+        } else {
+          g_standard_shoot_feed_stall_tick = 0U;
+        }
+        break;
+      case kStandardShootFeedReverse:
+        // 退弹：反转一段时间后恢复正转。
+        feed_target = -kStandardShootFeedReverseOmegaRadps;
+        if ((uint32_t)(now - g_standard_shoot_feed_reverse_tick) >=
+            kStandardShootFeedReverseMs) {
+          g_standard_shoot_feed_state = kStandardShootFeedNormal;
+          g_standard_shoot_feed_stall_tick = 0U;
+        }
+        break;
+      default:
+        g_standard_shoot_feed_state = kStandardShootFeedNormal;
+        break;
+    }
+  } else {
+    // 松开后清掉退弹状态，下次从正转上弹开始。
+    g_standard_shoot_feed_state = kStandardShootFeedNormal;
+    g_standard_shoot_feed_stall_tick = 0U;
+  }
+  g_standard_shoot_feed.state.given_omega = feed_target;
+
+  DjiMotorCurrentCalculate(&g_standard_shoot_friction[0]);
+  DjiMotorCurrentCalculate(&g_standard_shoot_friction[1]);
+  DjiMotorCurrentCalculate(&g_standard_shoot_feed);
+
+  uint8_t friction_tx_data[kStandardCanDataLength] = {0};
+  StandardPackDjiCurrents(&g_standard_shoot_friction[0],
+                          &g_standard_shoot_friction[1], NULL, NULL,
+                          friction_tx_data);
+  FdcanTransmit(&hfdcan3, friction_tx_data, kStandardCanDataLength, 0x200U);
+
+  uint8_t feed_tx_data[kStandardCanDataLength] = {0};
+  StandardPackDjiCurrents(&g_standard_shoot_feed, NULL, NULL, NULL,
+                          feed_tx_data);
+  FdcanTransmit(&hfdcan3, feed_tx_data, kStandardCanDataLength, 0x1FFU);
+}
+
+// ============================================================================
 // 新任务钩子：原 Chassis 任务槽位改作板间链路转发。
-// Manager / Gimbal / Shoot 的强钩子已改名 Legacy*，框架自动回落到 app_task.c 的
-// weak 空实现；原底盘控制实现完整保留在 StandardChassisControl() 中，将来恢复时
-// 把 Legacy 前缀去掉、恢复原钩子名即可。
+// Manager / Gimbal / Chassis 的旧实现保留为 Legacy*，没有挂到任务槽位；
+// 原底盘控制实现完整保留在 StandardChassisControl() 中，将来恢复时
+// 把 Legacy 前缀去掉、恢复原钩子名即可（注意与当前强钩子重名）。
 //
 // 云台 yaw/pitch：Manager 做鼠标/视觉输入和 BMI088 初始化，Gimbal 做 yaw 外环、
 // P1/P2 pitch 状态机和 FDCAN2 上的达妙控制；本地旧达妙 yaw 仍留在 Legacy 里。
@@ -1513,21 +1648,13 @@ void GimbalTaskLoop(void) {
   StandardGimbalImuUpdate();
   StandardGimbalPitchUpdate();
 
-  if (StandardIsSafeMode()) {
-    // DT7 掉线：目标跟住实测航向，恢复时不会突然回打。
-    g_standard.gimbal.target_yaw_angle = g_standard.gimbal.yaw_angle;
-    g_standard.gimbal.yaw_command_rate = 0.0f;
-    g_standard.gimbal.yaw_command_valid = false;
-    return;
-  }
-
-  StandardGimbalYawControl();
+  // Manual Yaw is computed directly by the sender; IMU cannot block it.
 }
 
 uint32_t ChassisTaskInit(void) {
   // 只初始化本任务需要的外设；不调用 StandardSharedInit()，避免电机/IMU/达妙使能。
   UartInit(&huart5, Dt7RxCallback);  // DT7（PD2/SBUS 接口，仅 RX）
-  ChassisLinkInit();                 // FDCAN3（PD12 RX / PD13 TX）板间链路
+  ChassisLinkInit();                 // FDCAN1（PD0 RX / PD1 TX）板间链路
   return kStandardChassisPeriodMs;   // 2ms 节拍
 }
 
@@ -1545,49 +1672,66 @@ void ChassisTaskLoop(void) {
   }
   divider = 0U;
 
-  // 摇杆是云台系（前=云台前）。先用自己的云台绝对航向旋到场地系；
-  // 0x100 的 vx/vy 仍按"场地意图"解释，底盘板继续用底盘 IMU 做
-  // 场地系->车体系。两次旋转合起来就是云台相对底盘的转角。
+  // 平移由 G 板连续航向定义；C 板 IMU 只完成最后的车体系换算。
+  // 真正缺失采样或无返回遥测时按车头系发送，不丢弃操作手的平移输入。
   float vx_gimbal = StandardClamp(
       -StandardRcNormalize(g_dt7_object.rocker.ch3) -
           (float)g_dt7_object.key.w + (float)g_dt7_object.key.s,
       -1.0f, 1.0f);
   float vy_gimbal = StandardClamp(
-      StandardRcNormalize(g_dt7_object.rocker.ch2) +
+      -StandardRcNormalize(g_dt7_object.rocker.ch2) +
           (float)g_dt7_object.key.a - (float)g_dt7_object.key.d,
       -1.0f, 1.0f);
   float wz = StandardClamp(
       StandardChassisYawRateCommand() / kStandardMaxOmegaRadps, -1.0f, 1.0f);
 
-  // 只有底盘板 IMU 就绪时才做云台系->场地系旋转。底盘板 IMU 失效时它会
-  // 退化成车头相对（ψ=0），这里必须同步退化为发原始云台系指令，否则
-  // 两次旋转会重复/错向。用带临界区的 getter 取最后一份 0x112。
+  // Only a fresh 0x112 selects whether C can perform field -> body conversion.
   ChassisYawFeedback yaw_feedback;
-  (void)ChassisLinkGetYawFeedback(&yaw_feedback);
-  float yaw_world = 0.0f;
-  if (g_standard.is_gimbal_initialized && g_standard.gimbal.imu_ready &&
-      yaw_feedback.chassis_imu_ready) {
-    yaw_world = kStandardGimbalYawWorldRotationSign *
-                    g_standard.gimbal.yaw_angle +
-                kStandardGimbalYawWorldOffsetRad;
-  }
-  float vx = cosf(yaw_world) * vx_gimbal - sinf(yaw_world) * vy_gimbal;
-  float vy = sinf(yaw_world) * vx_gimbal + cosf(yaw_world) * vy_gimbal;
-  // 旋转后矢量可能超过 1：按幅值归一化，保持方向且不超过 0x100 量程。
-  float magnitude = sqrtf(vx * vx + vy * vy);
-  if (magnitude > 1.0f) {
-    vx /= magnitude;
-    vy /= magnitude;
-  }
+  bool feedback_online = ChassisLinkGetYawFeedback(&yaw_feedback);
+  // Snapshot the translation reference, NOT the legacy calibration-ready yaw.
+  uint32_t imu_primask = __get_PRIMASK();
+  __disable_irq();
+  bool gimbal_heading_available = g_standard.is_gimbal_initialized &&
+      g_standard.gimbal.translation_heading.available;
+  float gimbal_yaw_angle = g_standard.gimbal.translation_heading.angle;
+  if (imu_primask == 0U) __enable_irq();
+  bool heading_available = feedback_online && yaw_feedback.chassis_imu_ready &&
+      gimbal_heading_available;
+  // 遥控器左右在输入处反转后，平移向量统一逆时针旋转 90 度：
+  // R(+pi/2) * (vx, vy) = (-vy, vx)，IMU 换系与启动回退均使用此结果。
+  GimbalTranslation translation = GimbalTranslationFromImu(
+      -vy_gimbal, vx_gimbal,
+      kStandardGimbalYawWorldRotationSign * gimbal_yaw_angle +
+          kStandardGimbalYawWorldOffsetRad,
+      heading_available);
 
   bool safe = StandardIsSafeMode();
-  ChassisLinkSendCommand(vx, vy, wz, !safe, StandardAutoSpinIsEnabled());
+  ChassisLinkSendCommand(translation.vx, translation.vy, wz, !safe,
+                         StandardAutoSpinIsEnabled(), translation.field_relative);
 
-  float yaw_rate = 0.0f;
-  bool yaw_enable = false;
-  if (g_standard.is_gimbal_initialized && g_standard.gimbal.yaw_command_valid) {
-    yaw_rate = g_standard.gimbal.yaw_command_rate;
-    yaw_enable = !safe;
+  float yaw_rate = StandardManualYawRate();
+  g_standard.gimbal.yaw_command_rate = safe ? 0.0f : yaw_rate;
+  ChassisLinkSendYawCommand(g_standard.gimbal.yaw_command_rate);
+}
+
+// 发射任务钩子：覆盖 app_task.c 的 weak 空实现。
+uint32_t ShootTaskInit(void) {
+  if (StandardIsUnitTestMode()) {
+    return kStandardShootPeriodMs;
   }
-  ChassisLinkSendYawCommand(yaw_rate, yaw_enable);
+  if (kStandardShootEnabled == 0U) {
+    return kStandardShootPeriodMs;
+  }
+  StandardShootInit();
+  return kStandardShootPeriodMs;
+}
+
+void ShootTaskLoop(void) {
+  if (StandardIsUnitTestMode()) {
+    return;
+  }
+  if (kStandardShootEnabled == 0U || !g_standard_shoot_initialized) {
+    return;
+  }
+  StandardShootUpdate();
 }
